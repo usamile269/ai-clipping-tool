@@ -1,19 +1,307 @@
 """Download a source video — free tools only.
 
-Prefers yt-dlp (handles YouTube and 1,000+ sites). Falls back to a plain
-HTTP download for direct media links (.mp4/.mov/.webm/.mkv).
+Prefers yt-dlp (handles YouTube and 1,000+ sites). YouTube extraction is
+tried with a rotation of player clients (android, ios, tv, web_safari,
+mweb, android_vr, then a plain default attempt) because datacenter IPs
+often get bot-checked on some clients but not others. Every failed
+attempt's yt-dlp output tail is printed to the job log so failures are
+diagnosable from the CI / Actions log instead of a bare exit code.
+
+Last resort for YouTube URLs only: the free Prexzy APIs
+(prexzyapis.com, no key). /download/ytmp4 returns a googlevideo
+download_url plus a qualities[] list of video-only streams, and
+/download/ytmp3 returns an M4A audio URL; a muxed file is used directly
+when available, otherwise a ~360p video-only stream and the M4A audio
+are downloaded and muxed with ffmpeg (-c copy). Note: googlevideo URLs
+are IP-sensitive, so this route may or may not work from a given host —
+the real HTTP result is logged either way.
+
+Falls back to a plain HTTP download for direct media links
+(.mp4/.mov/.webm/.mkv).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
 from urllib.parse import urlparse
 
 log = logging.getLogger("clipforge.download")
 DIRECT_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+# None = a final attempt with no explicit player client.
+PLAYER_CLIENTS = ["android", "ios", "tv", "web_safari", "mweb", "android_vr", None]
+TAIL_CHARS = 2000
+
+
+def _yt_dlp_cmd() -> list[str] | None:
+    if shutil.which("yt-dlp"):
+        return ["yt-dlp"]
+    try:
+        import yt_dlp  # noqa: F401
+        return ["python3", "-m", "yt_dlp"]
+    except ImportError:
+        return None
+
+
+def _client_args(client: str | None) -> list[str]:
+    if not client:
+        return []
+    return ["--extractor-args", f"youtube:player_client={client}"]
+
+
+def _tail(text: str | None) -> str:
+    return (text or "").strip()[-TAIL_CHARS:]
+
+
+def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _log_failure(what: str, proc: subprocess.CompletedProcess) -> str:
+    """Print a failed command's output tail to the log; return the tail."""
+    tail = _tail((proc.stderr or "") + "\n" + (proc.stdout or ""))
+    log.error("%s failed (exit %s). Output tail:\n%s", what, proc.returncode, tail)
+    print(f"[download] {what} failed (exit {proc.returncode}):\n{tail}", flush=True)
+    return tail
+
+
+def get_duration(url: str, timeout: int = 120) -> float | None:
+    """Best-effort duration (seconds) via yt-dlp, rotating player clients.
+
+    Returns None if every attempt fails (callers warn and continue).
+    """
+    cmd = _yt_dlp_cmd()
+    if not cmd:
+        return None
+    for client in PLAYER_CLIENTS:
+        label = client or "default"
+        try:
+            proc = _run(cmd + ["--no-playlist", "--print", "duration"]
+                        + _client_args(client) + [url], timeout=timeout)
+        except Exception as exc:  # timeout etc. — try the next client
+            log.warning("duration check via client=%s errored: %s", label, exc)
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                return float(proc.stdout.strip().splitlines()[-1])
+            except ValueError:
+                pass
+        _log_failure(f"duration check (client={label})", proc)
+    return None
+
+
+def _is_youtube(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    host = host.removeprefix("www.").removeprefix("m.").removeprefix("music.")
+    return host in YOUTUBE_HOSTS or host.endswith(".youtube.com")
+
+
+def _http_get_json(url: str, timeout: int = 60):
+    """GET JSON via requests if available, else urllib. Returns (status, obj)."""
+    try:
+        import requests
+        resp = requests.get(url, timeout=timeout,
+                            headers={"User-Agent": "ClipForge/1.0"})
+        log.info("GET %s -> HTTP %s", url.split("?")[0], resp.status_code)
+        print(f"[download] GET {url.split('?')[0]} -> HTTP {resp.status_code}",
+              flush=True)
+        try:
+            return resp.status_code, resp.json()
+        except ValueError:
+            return resp.status_code, None
+    except ImportError:
+        req = urllib.request.Request(url, headers={"User-Agent": "ClipForge/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _http_download(url: str, dest: str, timeout: int = 600) -> int:
+    """Stream `url` to `dest`; return bytes written. Raises on HTTP errors."""
+    try:
+        import requests
+        with requests.get(url, timeout=timeout, stream=True,
+                          headers={"User-Agent": "ClipForge/1.0"}) as resp:
+            log.info("file GET -> HTTP %s (%s)", resp.status_code, url[:80])
+            print(f"[download] file GET -> HTTP {resp.status_code}", flush=True)
+            resp.raise_for_status()
+            written = 0
+            with open(dest, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1 << 18):
+                    fh.write(chunk)
+                    written += len(chunk)
+            return written
+    except ImportError:
+        req = urllib.request.Request(url, headers={"User-Agent": "ClipForge/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, \
+                open(dest, "wb") as fh:  # noqa: S310
+            shutil.copyfileobj(resp, fh)
+            return os.path.getsize(dest)
+
+
+def _has_audio(path: str) -> bool | None:
+    """True/False if ffprobe can tell, else None."""
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        proc = _run(["ffprobe", "-v", "quiet", "-select_streams", "a",
+                     "-show_entries", "stream=index", "-of", "csv=p=0", path],
+                    timeout=60)
+        return bool(proc.stdout.strip())
+    except Exception:
+        return None
+
+
+def _prexzy_entries(data) -> list[dict]:
+    """Normalise the many shapes a Prexzy response can take into dicts."""
+    out: list[dict] = []
+    if isinstance(data, dict):
+        result = data.get("result") if isinstance(data.get("result"), dict) else data
+        url = result.get("download_url") or result.get("url") or result.get("link")
+        if url:
+            out.append({"url": url, "quality": result.get("quality", ""),
+                        "top": True})
+        for key in ("qualities", "formats", "quality", "downloads"):
+            items = result.get(key)
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        u = it.get("download_url") or it.get("url") or it.get("link")
+                        if u:
+                            out.append({"url": u,
+                                        "quality": it.get("quality", "")
+                                        or it.get("resolution", "")
+                                        or it.get("label", ""),
+                                        "height": it.get("height"),
+                                        "acodec": it.get("acodec"),
+                                        "vcodec": it.get("vcodec")})
+            elif isinstance(items, dict):
+                for label, u in items.items():
+                    if isinstance(u, str) and u.startswith("http"):
+                        out.append({"url": u, "quality": label})
+    return out
+
+
+def _entry_height(entry: dict) -> int | None:
+    if entry.get("height"):
+        try:
+            return int(entry["height"])
+        except (TypeError, ValueError):
+            pass
+    q = str(entry.get("quality", ""))
+    digits = "".join(ch for ch in q if ch.isdigit())
+    # e.g. "360p" / "720" — only trust plausible video heights.
+    if digits:
+        h = int(digits)
+        if 100 <= h <= 4320:
+            return h
+    return None
+
+
+def _prexzy_fallback(url: str, dest_dir: str) -> str:
+    """Last-resort YouTube download via the free Prexzy APIs (no key)."""
+    log.info("Prexzy fallback: trying prexzyapis.com for %s", url)
+    print("[download] Prexzy fallback: trying prexzyapis.com", flush=True)
+    enc = urllib.parse.quote(url, safe="")
+    errors: list[str] = []
+
+    status, data = _http_get_json(f"https://prexzyapis.com/download/ytmp4?url={enc}")
+    if status != 200 or not data:
+        raise RuntimeError(f"Prexzy ytmp4 returned HTTP {status} / no JSON")
+    entries = _prexzy_entries(data)
+    if not entries:
+        raise RuntimeError(f"Prexzy ytmp4 gave no download entries: "
+                           f"{str(data)[:300]}")
+
+    dest = os.path.join(dest_dir, "source.mp4")
+
+    # 1) Prefer a muxed file (top-level download_url, or an entry whose
+    #    codecs say it carries audio). Verify with ffprobe when possible.
+    muxed_candidates = [e for e in entries if e.get("top")] + \
+        [e for e in entries if e.get("acodec") not in (None, "none", "")]
+    tried = set()
+    for entry in muxed_candidates:
+        if entry["url"] in tried:
+            continue
+        tried.add(entry["url"])
+        tmp = os.path.join(dest_dir, "prexzy_muxed.mp4")
+        try:
+            size = _http_download(entry["url"], tmp)
+            log.info("Prexzy fallback: muxed candidate downloaded (%d bytes)", size)
+            if size < 10_000:
+                errors.append(f"muxed candidate too small ({size} bytes)")
+                continue
+            if _has_audio(tmp) is False:
+                log.info("Prexzy fallback: candidate has no audio stream; "
+                         "falling through to video+audio mux")
+                break  # it's video-only — go to the split route below
+            shutil.move(tmp, dest)
+            return dest
+        except Exception as exc:
+            errors.append(f"muxed download failed: {exc}")
+            log.warning("Prexzy fallback: %s", errors[-1])
+
+    # 2) Split route: ~360p video-only stream + M4A audio, mux with ffmpeg.
+    video_entries = sorted(entries, key=lambda e: abs((_entry_height(e) or 360) - 360))
+    video_path = os.path.join(dest_dir, "prexzy_video.mp4")
+    video_ok = False
+    for entry in video_entries:
+        try:
+            size = _http_download(entry["url"], video_path)
+            log.info("Prexzy fallback: video stream %s downloaded (%d bytes)",
+                     entry.get("quality", "?"), size)
+            if size >= 10_000:
+                video_ok = True
+                break
+            errors.append(f"video entry too small ({size} bytes)")
+        except Exception as exc:
+            errors.append(f"video download failed: {exc}")
+            log.warning("Prexzy fallback: %s", errors[-1])
+    if not video_ok:
+        raise RuntimeError("Prexzy fallback failed — no usable video stream. "
+                           + "; ".join(errors[-3:]))
+
+    status, adata = _http_get_json(f"https://prexzyapis.com/download/ytmp3?url={enc}")
+    audio_entries = _prexzy_entries(adata) if adata else []
+    if status != 200 or not audio_entries:
+        raise RuntimeError(f"Prexzy ytmp3 returned HTTP {status} / no audio entry")
+    audio_path = os.path.join(dest_dir, "prexzy_audio.m4a")
+    size = _http_download(audio_entries[0]["url"], audio_path)
+    log.info("Prexzy fallback: audio downloaded (%d bytes)", size)
+    if size < 5_000:
+        raise RuntimeError(f"Prexzy fallback: audio file too small ({size} bytes)")
+
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("Prexzy fallback: ffmpeg not available to mux "
+                           "video+audio")
+    proc = _run(["ffmpeg", "-y", "-i", video_path, "-i", audio_path,
+                 "-c", "copy", "-shortest", dest], timeout=600)
+    if proc.returncode != 0 or not os.path.exists(dest):
+        tail = _log_failure("Prexzy ffmpeg mux", proc)
+        raise RuntimeError(f"Prexzy fallback: ffmpeg mux failed: {tail[-500:]}")
+    log.info("Prexzy fallback: muxed video+audio -> %s", dest)
+    print("[download] Prexzy fallback: SUCCESS (muxed video+audio)", flush=True)
+    return dest
+
+
+def _find_source(dest_dir: str) -> str | None:
+    for name in sorted(os.listdir(dest_dir)):
+        if name.startswith("source.") and not name.endswith((".part", ".ytdl")):
+            return os.path.join(dest_dir, name)
+    return None
+
+
+def _clean_partials(dest_dir: str) -> None:
+    for name in os.listdir(dest_dir):
+        if name.startswith("source."):
+            try:
+                os.remove(os.path.join(dest_dir, name))
+            except OSError:
+                pass
 
 
 def download(url: str, dest_dir: str) -> str:
@@ -23,20 +311,33 @@ def download(url: str, dest_dir: str) -> str:
     os.makedirs(dest_dir, exist_ok=True)
     out_tpl = os.path.join(dest_dir, "source.%(ext)s")
 
-    cmd = None
-    if shutil.which("yt-dlp"):
-        cmd = ["yt-dlp"]
-    else:
-        try:
-            import yt_dlp  # noqa: F401
-            cmd = ["python3", "-m", "yt_dlp"]
-        except ImportError:
-            cmd = None
+    cmd = _yt_dlp_cmd()
+    last_error = ""
     if cmd:
-        log.info("Downloading with yt-dlp: %s", url)
-        subprocess.run(cmd + ["-f", "bv*+ba/b", "--merge-output-format", "mp4",
-                              "--no-playlist", "-o", out_tpl, url],
-                       check=True, capture_output=True, text=True, timeout=1800)
+        for client in PLAYER_CLIENTS:
+            label = client or "default"
+            log.info("Downloading with yt-dlp (client=%s): %s", label, url)
+            print(f"[download] yt-dlp attempt client={label}: {url}", flush=True)
+            try:
+                proc = _run(cmd + ["-f", "bv*+ba/b", "--merge-output-format", "mp4",
+                                   "--no-playlist", "-o", out_tpl]
+                            + _client_args(client) + [url], timeout=1800)
+            except subprocess.TimeoutExpired:
+                last_error = f"yt-dlp (client={label}) timed out after 1800s"
+                log.error(last_error)
+                _clean_partials(dest_dir)
+                continue
+            if proc.returncode == 0:
+                found = _find_source(dest_dir)
+                if found:
+                    log.info("yt-dlp (client=%s) succeeded: %s", label, found)
+                    return found
+                last_error = f"yt-dlp (client={label}) exited 0 but produced no file"
+                log.error(last_error)
+            else:
+                last_error = _log_failure(f"yt-dlp download (client={label})", proc)
+            _clean_partials(dest_dir)
+        log.error("All yt-dlp player-client attempts failed for %s", url)
     elif urlparse(url).path.lower().endswith(DIRECT_EXTS):
         dest = os.path.join(dest_dir, "source" + os.path.splitext(urlparse(url).path)[1])
         log.info("Direct download: %s", url)
@@ -45,7 +346,20 @@ def download(url: str, dest_dir: str) -> str:
     else:
         raise RuntimeError("yt-dlp is not installed and the URL is not a direct "
                            "media file. Run: pip install yt-dlp")
-    for name in os.listdir(dest_dir):
-        if name.startswith("source."):
-            return os.path.join(dest_dir, name)
-    raise RuntimeError("Download finished but no file was produced")
+
+    # yt-dlp existed but every client failed.
+    if _is_youtube(url):
+        try:
+            return _prexzy_fallback(url, dest_dir)
+        except Exception as exc:
+            raise RuntimeError(
+                f"All download routes failed for {url}. "
+                f"Last yt-dlp error: {last_error[-800:]} | Prexzy fallback: {exc}"
+            ) from exc
+    if urlparse(url).path.lower().endswith(DIRECT_EXTS):
+        dest = os.path.join(dest_dir, "source" + os.path.splitext(urlparse(url).path)[1])
+        log.info("Direct download (after yt-dlp failed): %s", url)
+        urllib.request.urlretrieve(url, dest)  # noqa: S310 - scheme validated above
+        return dest
+    raise RuntimeError(f"yt-dlp failed for {url} after all player-client "
+                       f"attempts. Last error: {last_error[-800:]}")

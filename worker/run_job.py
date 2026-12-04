@@ -20,7 +20,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,20 +29,16 @@ MAX_MINUTES_DEFAULT = 45.0
 
 
 def url_duration(url: str) -> float | None:
-    """Best-effort duration (seconds) via yt-dlp without downloading."""
-    cmd = None
-    if shutil.which("yt-dlp"):
-        cmd = ["yt-dlp"]
-    else:
-        try:
-            import yt_dlp  # noqa: F401
-            cmd = [sys.executable, "-m", "yt_dlp"]
-        except ImportError:
-            return None
+    """Best-effort duration (seconds) via yt-dlp without downloading.
+
+    Delegates to pipeline.download.get_duration, which rotates the same
+    YouTube player clients as the download itself and logs yt-dlp's
+    output tail on failure. Returns None if every attempt fails
+    (caller warns and continues).
+    """
     try:
-        out = subprocess.run(cmd + ["--no-playlist", "--print", "duration", url],
-                             capture_output=True, text=True, timeout=120, check=True)
-        return float(out.stdout.strip().splitlines()[-1])
+        from pipeline.download import get_duration
+        return get_duration(url)
     except Exception:
         return None
 
