@@ -43,6 +43,36 @@ YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 PLAYER_CLIENTS = ["android", "ios", "tv", "web_safari", "mweb", "android_vr", None]
 TAIL_CHARS = 2000
 
+# Optional proxy for YouTube fetches ONLY (yt-dlp invocations and the
+# Prexzy API / googlevideo downloads). The GitHub Actions workflow sets
+# CLIPFORGE_PROXY (e.g. socks5h://127.0.0.1:40000) when a Cloudflare
+# WARP egress is connected, because datacenter IPs are bot-blocked by
+# YouTube directly. Direct-file downloads (Vercel Blob / direct media
+# URLs) are NEVER routed through it. Empty = today's behavior, exactly.
+PROXY = os.environ.get("CLIPFORGE_PROXY", "").strip()
+if PROXY:
+    log.info("download: using CLIPFORGE_PROXY for YouTube fetches")
+    print("[download] using CLIPFORGE_PROXY for YouTube fetches", flush=True)
+
+
+def _proxy_args() -> list[str]:
+    """yt-dlp CLI fragment routing the fetch through PROXY, or []."""
+    return ["--proxy", PROXY] if PROXY else []
+
+
+def _requests_proxies() -> dict | None:
+    """requests `proxies=` mapping for PROXY, or None (direct)."""
+    return {"http": PROXY, "https": PROXY} if PROXY else None
+
+
+def _proxied_urlopen(req, timeout: int):
+    """urlopen honoring PROXY — urllib fallback path (requests is primary)."""
+    if PROXY:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
 
 def _yt_dlp_cmd() -> list[str] | None:
     if shutil.which("yt-dlp"):
@@ -93,7 +123,8 @@ def get_duration(url: str, timeout: int = 120) -> float | None:
         label = client or "default"
         try:
             proc = _run(cmd + ["--no-playlist", "--print", "duration"]
-                        + _client_args(client) + [url], timeout=timeout)
+                        + _client_args(client) + _proxy_args() + [url],
+                        timeout=timeout)
         except Exception as exc:  # timeout etc. — try the next client
             log.warning("duration check via client=%s errored: %s", label, exc)
             continue
@@ -137,7 +168,8 @@ def _http_get_json(url: str, timeout: int = 60):
     try:
         import requests
         resp = requests.get(url, timeout=timeout,
-                            headers={"User-Agent": "ClipForge/1.0"})
+                            headers={"User-Agent": "ClipForge/1.0"},
+                            proxies=_requests_proxies())
         log.info("GET %s -> HTTP %s", url.split("?")[0], resp.status_code)
         print(f"[download] GET {url.split('?')[0]} -> HTTP {resp.status_code}",
               flush=True)
@@ -147,7 +179,7 @@ def _http_get_json(url: str, timeout: int = 60):
             return resp.status_code, None
     except ImportError:
         req = urllib.request.Request(url, headers={"User-Agent": "ClipForge/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _proxied_urlopen(req, timeout) as resp:  # noqa: S310
             return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
 
 
@@ -166,13 +198,14 @@ def _fetch_range(url: str, start: int, end: int, timeout: int):
     headers = {"User-Agent": CHROME_UA, "Range": f"bytes={start}-{end}"}
     try:
         import requests
-        resp = requests.get(url, timeout=timeout, headers=headers)
+        resp = requests.get(url, timeout=timeout, headers=headers,
+                            proxies=_requests_proxies())
         return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}, \
             resp.content
     except ImportError:
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            with _proxied_urlopen(req, timeout) as resp:  # noqa: S310
                 return resp.status, \
                     {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
@@ -489,7 +522,8 @@ def download(url: str, dest_dir: str) -> str:
             try:
                 proc = _run(cmd + ["-f", "bv*+ba/b", "--merge-output-format", "mp4",
                                    "--no-playlist", "-o", out_tpl]
-                            + _client_args(client) + [url], timeout=1800)
+                            + _client_args(client) + _proxy_args() + [url],
+                            timeout=1800)
             except subprocess.TimeoutExpired:
                 last_error = f"yt-dlp (client={label}) timed out after 1800s"
                 log.error(last_error)
