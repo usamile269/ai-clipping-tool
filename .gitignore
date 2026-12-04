@@ -1,0 +1,8 @@
+worker/jobs/
+worker/__pycache__/
+worker/pipeline/__pycache__/
+worker/.env
+*.mp4
+!assets/*.mp4
+.DS_Store
+.vercel

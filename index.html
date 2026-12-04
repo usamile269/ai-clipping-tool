@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ClipForge — AI Clipping Tool</title>
+<meta name="description" content="Turn one long video into viral 9:16 clips. AI finds the moments, cuts, reframes and captions them — 100% free stack.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,700;0,9..40,900;1,9..40,700;1,9..40,900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23f5f5f4'/><path d='M38 30l32 20-32 20z' fill='%230c0c0d'/></svg>">
+</head>
+<body>
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="nav">
+  <a class="brand" href="#">
+    <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span>
+    <span class="brand-name">Clip<em>Forge</em></span>
+  </a>
+  <nav class="nav-links">
+    <a href="#tool">Tool</a><a href="#how">How it works</a><a href="#clips" id="navResults" class="hidden">My clips</a>
+  </nav>
+  <div class="nav-right">
+    <span class="pill mono" id="backendPill" title="Worker status">● checking worker…</span>
+    <span class="pill pill-dev">Developed by Dev Ahmad</span>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <p class="eyebrow mono">AI CLIPPING TOOL — 100% FREE STACK</p>
+    <h1>One long video in.<br><span class="hero-accent">Viral clips out.</span></h1>
+    <p class="hero-sub">Paste a YouTube link or drop a video. The AI transcribes it, finds the moments
+      most likely to go viral, reframes them to 9:16, burns animated captions and writes the title + hashtags.</p>
+    <div class="hero-stats mono">
+      <span><strong id="statClips">0</strong> clips made</span>
+      <span class="dot">·</span><span><strong>9:16</strong> vertical</span>
+      <span class="dot">·</span><span><strong>0</strong> paid APIs</span>
+    </div>
+  </section>
+
+  <section class="card tool-card" id="tool">
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tabUrl" role="tab">YouTube / Video link</button>
+      <button class="tab" id="tabFile" role="tab">Upload a file</button>
+    </div>
+
+    <div id="paneUrl">
+      <label class="field-label" for="urlInput">Video link</label>
+      <input id="urlInput" class="input" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">
+    </div>
+
+    <div id="paneFile" class="hidden">
+      <label class="field-label">Video file</label>
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <input id="fileInput" type="file" accept="video/*" hidden>
+        <span class="dz-title" id="dzTitle">Drop your video here, or click to browse</span>
+        <span class="dz-sub mono" id="dzSub">MP4 / MOV / WEBM — processed by your own worker, nothing is uploaded to a third party</span>
+      </label>
+    </div>
+
+    <div class="options-grid">
+      <div>
+        <label class="field-label" for="clipCount">Number of clips</label>
+        <select id="clipCount" class="input">
+          <option value="3">3 clips</option><option value="5" selected>5 clips</option>
+          <option value="8">8 clips</option><option value="10">10 clips</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="clipLength">Clip length</label>
+        <select id="clipLength" class="input">
+          <option value="30">≈ 30 sec</option><option value="45" selected>≈ 45 sec</option>
+          <option value="60">≈ 60 sec</option><option value="90">≈ 90 sec</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="language">Video language</label>
+        <select id="language" class="input">
+          <option value="auto" selected>Auto-detect</option><option value="en">English</option>
+          <option value="ur">Urdu</option><option value="hi">Hindi</option>
+        </select>
+      </div>
+    </div>
+
+    <label class="field-label">Caption style</label>
+    <div class="style-picker" id="stylePicker">
+      <button class="style-chip active" data-style="bold-pop"><span class="chip-preview chip-bold">Aa</span>Bold Pop<small>word-by-word highlight</small></button>
+      <button class="style-chip" data-style="clean"><span class="chip-preview chip-clean">Aa</span>Clean Minimal<small>simple white captions</small></button>
+      <button class="style-chip" data-style="classic"><span class="chip-preview chip-classic">Aa</span>Classic Yellow<small>bold yellow on black</small></button>
+      <button class="style-chip" data-style="karaoke"><span class="chip-preview chip-karaoke">Aa</span>Karaoke<small>progress fill effect</small></button>
+    </div>
+
+    <details class="advanced">
+      <summary>Worker settings</summary>
+      <label class="field-label" for="backendUrl">Worker URL (your free backend)</label>
+      <input id="backendUrl" class="input mono" type="url" value="http://localhost:8000">
+      <p class="hint">Leave as-is for local use. If the worker is offline, the tool runs in demo mode so you can preview the full flow.</p>
+    </details>
+
+    <button class="btn-primary" id="processBtn">✂&nbsp; Create my clips</button>
+    <p class="form-error hidden" id="formError" role="alert"></p>
+  </section>
+
+  <section class="card progress-card hidden" id="progressCard">
+    <div class="progress-head">
+      <h2 id="progressTitle">Processing your video…</h2>
+      <span class="mono" id="progressPct">0%</span>
+    </div>
+    <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+    <ol class="stages" id="stageList">
+      <li data-stage="download"><span class="stage-dot"></span>Downloading video</li>
+      <li data-stage="transcribe"><span class="stage-dot"></span>Transcribing speech (Whisper)</li>
+      <li data-stage="score"><span class="stage-dot"></span>Finding viral moments (AI scoring)</li>
+      <li data-stage="cut"><span class="stage-dot"></span>Cutting &amp; reframing to 9:16</li>
+      <li data-stage="captions"><span class="stage-dot"></span>Burning animated captions</li>
+      <li data-stage="done"><span class="stage-dot"></span>Finishing up</li>
+    </ol>
+    <p class="hint mono" id="progressNote"></p>
+  </section>
+
+  <section id="clips" class="hidden">
+    <div class="results-head">
+      <h2>Your clips</h2>
+      <span class="pill mono" id="resultsMeta"></span>
+    </div>
+    <div class="clips-grid" id="clipsGrid"></div>
+  </section>
+
+  <section class="how" id="how">
+    <h2>How it works</h2>
+    <div class="how-grid">
+      <div class="card how-card"><span class="mono how-num">01</span><h3>Transcribe</h3><p>faster-whisper runs locally and turns speech into timed text — English, Urdu or Hindi.</p></div>
+      <div class="card how-card"><span class="mono how-num">02</span><h3>Score moments</h3><p>Hooks, questions, strong claims, laughter and energy peaks are scored for virality. An optional free Groq key sharpens the picks — it works without one too.</p></div>
+      <div class="card how-card"><span class="mono how-num">03</span><h3>Cut &amp; reframe</h3><p>FFmpeg cuts each moment and reframes it to 9:16 with a centre-weighted crop, ready for Shorts, Reels and TikTok.</p></div>
+      <div class="card how-card"><span class="mono how-num">04</span><h3>Caption &amp; post</h3><p>Animated-style captions are burned in, and every clip ships with a title and hashtags so posting takes one tap.</p></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>ClipForge — built on a 100% free, open-source stack: FFmpeg · yt-dlp · faster-whisper</span>
+  <span class="mono">v0.1 MVP</span>
+</footer>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
