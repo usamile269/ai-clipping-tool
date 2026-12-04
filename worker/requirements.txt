@@ -6,4 +6,5 @@ pydantic>=2.6
 requests>=2.31          # optional Groq free-tier calls
 yt-dlp>=2024.4          # video download (YouTube + 1000s of sites)
 faster-whisper>=1.0     # local transcription (free; model downloads once)
+av==12.3.0               # PyAV pin: newer builds crash faster-whisper 1.2.x (open() metadata_errors TypeError)
 # System dependency (not pip): ffmpeg with libass — e.g. apt install ffmpeg
