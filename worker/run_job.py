@@ -53,6 +53,10 @@ def main() -> int:
     ap.add_argument("--clip-seconds", type=float, default=45)
     ap.add_argument("--language", default="auto")
     ap.add_argument("--caption-style", default="bold-pop")
+    ap.add_argument("--fill-mode", default="crop", choices=("crop", "blur"),
+                    help="9:16 framing: centre-crop (default) or blurred pad. "
+                         "The workflow only passes this once clip.yml declares "
+                         "a fill_mode input; the crop default is safe until then.")
     ap.add_argument("--output-dir", default="output")
     ap.add_argument("--max-minutes", type=float, default=MAX_MINUTES_DEFAULT)
     args = ap.parse_args()
@@ -87,7 +91,8 @@ def main() -> int:
     opts = {"clip_count": max(1, min(args.clips, 10)),
             "clip_length": args.clip_seconds,
             "caption_style": args.caption_style,
-            "language": args.language}
+            "language": args.language,
+            "fill_mode": args.fill_mode}
     kwargs = {"source_url": args.url} if args.url else {"source_file": os.path.abspath(args.file)}
     meta = run_pipeline(args.job_id, opts, **kwargs)
 
@@ -99,11 +104,20 @@ def main() -> int:
             continue
         dest = os.path.join(out_dir, c["file"])
         shutil.copyfile(src_file, dest)
-        clips.append({"file": c["file"], "title": c.get("title", ""),
-                      "score": c.get("score"), "why": c.get("why", ""),
-                      "hashtags": c.get("hashtags", ""),
-                      "start": c.get("start"), "duration": c.get("duration"),
-                      "size": os.path.getsize(dest)})
+        entry = {"file": c["file"], "title": c.get("title", ""),
+                 "score": c.get("score"), "why": c.get("why", ""),
+                 "hashtags": c.get("hashtags", ""),
+                 "start": c.get("start"), "duration": c.get("duration"),
+                 "size": os.path.getsize(dest)}
+        # Poster thumbnail (clip-N.jpg) rides along so it can be published
+        # as a release asset next to the mp4.
+        thumb_name = c.get("thumbnail")
+        if thumb_name:
+            thumb_src = os.path.join(src_clips_dir, thumb_name)
+            if os.path.exists(thumb_src):
+                shutil.copyfile(thumb_src, os.path.join(out_dir, thumb_name))
+                entry["thumbnail"] = thumb_name
+        clips.append(entry)
     if not clips:
         print("ERROR: pipeline finished but produced no clips.", file=sys.stderr)
         return 4

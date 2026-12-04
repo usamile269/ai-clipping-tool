@@ -1,19 +1,81 @@
-/* ClipForge frontend — fully working flow.
-   The form calls /api/trigger (Vercel serverless, which dispatches a free
-   GitHub Actions job), then polls /api/status until the job's GitHub
-   Release appears, and renders the real clips. There is NO demo mode:
-   if the backend is not configured, the user sees an honest error. */
+/* ClipForge frontend — fully working flow, two source modes:
+   - Upload (default): the file goes straight from the browser to
+     Vercel Blob via /api/blob-upload (client upload), then the blob
+     URL is handed to /api/trigger.
+   - Link: a video URL is handed to /api/trigger directly.
+   Either way the serverless trigger dispatches a free GitHub Actions
+   job; the page polls /api/status until the job's GitHub Release
+   appears, then renders the real clips. There is NO demo mode: if the
+   backend is not configured, the user sees an honest error. */
 "use strict";
 const $ = (s) => document.querySelector(s);
-const state = { style: "bold-pop", jobId: null, clipsMade: 0, startedAt: 0 };
+const state = { style: "bold-pop", mode: "upload", file: null, jobId: null, clipsMade: 0, startedAt: 0 };
 const POLL_MS = 10000;
 const MAX_POLLS = 450; // ~75 minutes of polling, then we stop with a note
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // matches the server-side token cap
+const BLOB_CLIENT_ESM = "https://cdn.jsdelivr.net/npm/@vercel/blob@2.9.0/client/+esm";
 
 $("#stylePicker").addEventListener("click", e => {
   const chip = e.target.closest(".style-chip"); if (!chip) return;
   document.querySelectorAll(".style-chip").forEach(c => c.classList.remove("active"));
   chip.classList.add("active"); state.style = chip.dataset.style;
 });
+
+/* ---------- source tabs ---------- */
+function setMode(mode) {
+  state.mode = mode;
+  $("#tabUpload").classList.toggle("active", mode === "upload");
+  $("#tabLink").classList.toggle("active", mode === "link");
+  $("#paneUpload").classList.toggle("hidden", mode !== "upload");
+  $("#paneUrl").classList.toggle("hidden", mode !== "link");
+}
+$("#tabUpload").addEventListener("click", () => setMode("upload"));
+$("#tabLink").addEventListener("click", () => setMode("link"));
+
+/* ---------- upload: file picking + drag & drop ---------- */
+function fmtBytes(n) {
+  return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+}
+function setFile(file) {
+  const err = $("#formError"); err.classList.add("hidden");
+  if (!file) return;
+  const okType = (file.type && file.type.startsWith("video/")) ||
+    /\.(mp4|mov|webm|mkv|m4v)$/i.test(file.name);
+  if (!okType) { showError("That doesn't look like a video file — pick an MP4, MOV, WebM or MKV."); return; }
+  if (file.size > MAX_UPLOAD_BYTES) { showError("That file is over the 500 MB upload limit — trim it or use a smaller export."); return; }
+  state.file = file;
+  $("#dzTitle").textContent = file.name;
+  $("#dzSub").textContent = fmtBytes(file.size) + " · ready — hit “Create my clips”";
+}
+$("#fileInput").addEventListener("change", e => setFile(e.target.files[0]));
+const dz = $("#dropzone");
+["dragover", "dragenter"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add("drag"); }));
+["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove("drag"); }));
+dz.addEventListener("drop", e => setFile(e.dataTransfer.files && e.dataTransfer.files[0]));
+
+function showUploadProgress(pct, note) {
+  $("#uploadProgress").classList.remove("hidden");
+  $("#uploadFill").style.width = pct + "%";
+  $("#uploadNote").textContent = note || "";
+}
+function hideUploadProgress() { $("#uploadProgress").classList.add("hidden"); }
+
+async function uploadToBlob(file) {
+  const { upload } = await import(BLOB_CLIENT_ESM);
+  const safeName = file.name.replace(/[^A-Za-z0-9._-]+/g, "_") || "video.mp4";
+  showUploadProgress(0, "Uploading " + file.name + " (" + fmtBytes(file.size) + ")…");
+  const blob = await upload("sources/" + Date.now() + "-" + safeName, file, {
+    access: "public",
+    handleUploadUrl: "/api/blob-upload",
+    multipart: true, // parallel part uploads + retries for big files
+    contentType: file.type || undefined,
+    onUploadProgress: ({ percentage }) => {
+      showUploadProgress(percentage, "Uploading " + file.name + " — " + Math.round(percentage) + "%");
+    },
+  });
+  showUploadProgress(100, "Upload complete — starting your clip job…");
+  return blob;
+}
 
 /* ---------- backend configuration check ---------- */
 async function checkBackend() {
@@ -57,30 +119,61 @@ function estimateStage() {
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+function showError(msg) {
+  const err = $("#formError");
+  err.textContent = msg; err.classList.remove("hidden");
+}
+
 /* ---------- main flow ---------- */
 $("#processBtn").onclick = async () => {
   const err = $("#formError"); err.classList.add("hidden");
-  const source = $("#urlInput").value.trim();
-  if (!/^https?:\/\/.+/i.test(source)) return fail("Paste a valid video link first.");
   const opts = {
-    video_url: source,
     clips: +$("#clipCount").value, clip_seconds: +$("#clipLength").value,
     language: $("#language").value, caption_style: state.style,
+    fill_mode: $("#fillMode").value,
   };
-  const btn = $("#processBtn"); btn.disabled = true; btn.textContent = "Starting job…";
+  const btn = $("#processBtn"); btn.disabled = true;
+  try {
+    let payload;
+    if (state.mode === "upload") {
+      if (!state.file) return showError("Choose a video file first — drop one in the box above.");
+      btn.textContent = "Uploading…";
+      let blob;
+      try {
+        blob = await uploadToBlob(state.file);
+      } catch (e) {
+        hideUploadProgress();
+        const msg = (e && e.message) || "upload failed";
+        return showError("Upload failed: " + msg +
+          " — if this keeps happening, the site owner may not have finished the one-time Blob setup yet (see README).");
+      }
+      payload = { source_type: "upload", blob_url: blob.url, filename: state.file.name, ...opts };
+    } else {
+      const source = $("#urlInput").value.trim();
+      if (!/^https?:\/\/.+/i.test(source)) return showError("Paste a valid video link first.");
+      payload = { video_url: source, ...opts };
+    }
+    btn.textContent = "Starting job…";
+    await startJob(payload);
+  } finally {
+    btn.disabled = false; btn.innerHTML = "✂&nbsp; Create my clips";
+  }
+};
+
+async function startJob(payload) {
   try {
     const r = await fetch("/api/trigger", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(opts),
+      body: JSON.stringify(payload),
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) {
       if (data.error === "backend_not_configured") {
         showProgress("queued", 0, "", "Backend not configured");
         $("#progressNote").textContent = data.message || "Backend not configured — the site owner needs to finish the one-time setup (see README). No clips were made.";
-        return fail("Backend not configured — setup is not finished yet. No fake clips here: nothing was processed.");
+        return showError("Backend not configured — setup is not finished yet. No fake clips here: nothing was processed.");
       }
-      return fail(data.message || "Could not start the job. Check the link and try again.");
+      return showError(data.message || "Could not start the job. Check the link and try again.");
     }
     state.jobId = data.job_id; state.startedAt = Date.now();
     try { localStorage.setItem("clipforge_job", state.jobId); } catch {}
@@ -88,12 +181,9 @@ $("#processBtn").onclick = async () => {
     showProgress("queued", 4, "Job " + state.jobId + " queued on GitHub Actions (free runner). This can take several minutes for a long video.");
     await pollJob(state.jobId);
   } catch (e) {
-    fail("Network problem starting the job — please try again.");
-  } finally {
-    btn.disabled = false; btn.innerHTML = "✂&nbsp; Create my clips";
+    showError("Network problem starting the job — please try again.");
   }
-  function fail(msg) { err.textContent = msg; err.classList.remove("hidden"); }
-};
+}
 
 async function pollJob(jobId) {
   for (let n = 0; n < MAX_POLLS; n++) {
@@ -154,8 +244,12 @@ function renderClips(clips, releaseUrl) {
     const card = document.createElement("article");
     card.className = "card clip-card";
     const tags = tagText(c.hashtags);
+    const media = c.thumbnail_url
+      ? `<a href="${c.download_url}" target="_blank" rel="noopener" title="Open the clip">
+           <img src="${c.thumbnail_url}" alt="Clip poster frame" loading="lazy"></a>`
+      : `<video src="${c.download_url}" controls preload="metadata" playsinline></video>`;
     card.innerHTML = `
-      <div class="clip-media"><video src="${c.download_url}" controls preload="metadata" playsinline></video>
+      <div class="clip-media">${media}
         <span class="score-badge mono">${c.score != null ? "★ " + c.score + "/100 viral" : "Clip " + (i + 1)}</span>
         <span class="dur-badge mono">${fmtTime(c.start)}${c.duration ? " · " + Math.round(c.duration) + "s" : ""}</span>
       </div>

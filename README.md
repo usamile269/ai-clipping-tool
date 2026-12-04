@@ -37,6 +37,7 @@ DM Sans / Inter + DM Mono, monochrome with a single accent. Responsive
 | Job | Tool | Cost |
 |---|---|---|
 | Frontend hosting | Vercel (static) | Free tier |
+| Upload storage | Vercel Blob (temporary source files) | Free tier |
 | Source code | GitHub repo `usamile269/ai-clipping-tool` | Free |
 | Video download | yt-dlp | Free / open source |
 | Transcription | faster-whisper, runs locally (tiny/base model) | Free / open source |
@@ -114,6 +115,70 @@ alternative for running the same pipeline on your own machine.
    a clear `backend_not_configured` error and the page shows it honestly
    (no demo/fake clips).
 
+## Upload mode (v0.3) — the reliable path
+
+YouTube blocks the free Actions runner's IP range ("Sign in to confirm
+you're not a bot"), so **link jobs for YouTube videos fail at download**.
+Upload mode — the tab the site opens on — works end to end:
+
+```
+Browser ── direct client upload ──▶ Vercel Blob (free tier, temporary)
+   │                                     │ plain https file URL
+   └─▶ /api/trigger {source_type:"upload", blob_url} ─▶ same clip.yml job
+```
+
+- `/api/blob-upload` issues short-lived client-upload tokens via
+  `@vercel/blob` (`handleUpload`): **video files only, max 500 MB**,
+  token payload carries nothing sensitive.
+- `/api/trigger` only accepts blob URLs on `*.vercel-storage.com` /
+  `*.blob.vercel-storage.com` hosts, then passes the URL to the
+  workflow as its `video_url` input; the pipeline downloads it directly
+  (no yt-dlp extraction for direct file URLs).
+- **One-time setup:** in the Vercel project open **Storage → Create →
+  Blob**, connect the store to the project (this auto-sets
+  `BLOB_READ_WRITE_TOKEN`), then redeploy. Until then, uploads return
+  an honest `blob_not_configured` error; link mode is unaffected.
+- The uploaded file is **temporary** working storage — delete blobs you
+  no longer need; the finished clips live in the GitHub Release as
+  usual (and are public, like link-mode clips).
+
+## Editing features (every clip, both modes)
+
+All free, all FFmpeg, in one render pass (`worker/pipeline/`):
+
+- **Hook title** — the clip's generated title as big bold text over the
+  first ~2.5 s, with a fade + subtle scale-in (an ASS `Hook` event).
+- **Punch-in zoom** — a smooth 1.0→1.15→1.0 zoompan on the loudest
+  ~1.5 s of the segment (pure-Python RMS audio analysis; midpoint
+  fallback when analysis is unavailable).
+- **Jump cuts** — silences ≥ ~0.7 s are removed (silencedetect +
+  trim/concat) and captions are re-timed through the exact same
+  keep-ranges, so sync is preserved. Applied **only** when word-level
+  timestamps exist — otherwise the clip renders uncut rather than risk
+  caption drift.
+- **Progress bar** — a thin accent-yellow bar along the bottom edge
+  that fills with playback (geq painted on the bottom strip; drawbox's
+  time expressions proved unreliable in current FFmpeg builds).
+- **Polish** — `eq=contrast=1.05:saturation=1.15:brightness=0.02`,
+  `loudnorm=I=-16:TP=-1.5:LRA=11`, output stays 1080×1920 @ 30 fps.
+- **Fill mode** — *Crop* (centre-crop fills the frame) or *Blur pad*
+  (whole video fits over a blurred copy of itself); one select on the
+  site serves both tabs.
+- **Thumbnail** — a poster JPG (~1 s frame) per clip, named in
+  `metadata.json` (`thumbnail`) and shown in the results grid.
+
+### Workflow wiring still needed in `clip.yml` (managed separately)
+
+The code is ready; two small workflow additions light everything up:
+
+- a `fill_mode` input (default `"crop"`) forwarded to the worker as
+  `--fill-mode "${{ inputs.fill_mode }}"`. Until it exists,
+  `/api/trigger` deliberately does **not** send the input (GitHub
+  rejects dispatches carrying undeclared inputs) and clips use crop.
+- add `output/*.jpg` to both `gh release` commands in the publish step
+  so poster thumbnails ship as release assets (the site falls back to
+  the video element until they are published).
+
 ### Limits & privacy (read this)
 
 - **Videos up to 45 minutes** — longer videos are rejected by the runner.
@@ -146,9 +211,14 @@ alternative for running the same pipeline on your own machine.
 ## Repo layout
 
 ```
-index.html · assets/        Frontend (Vercel static)
+index.html · assets/        Frontend (Vercel static, Upload + Link tabs)
+package.json                Pins @vercel/blob for the serverless functions
+api/trigger.js              Starts a job (link URL or validated Blob URL)
+api/status.js               Job status + clips from the GitHub Release
+api/blob-upload.js          Vercel Blob client-upload token endpoint
 vercel.json                 Vercel config
-worker/app.py               FastAPI endpoints + job state
+worker/app.py               FastAPI endpoints + job state (local alternative)
+worker/run_job.py           Actions entry point (URL → clips + metadata.json)
 worker/pipeline/            download · transcribe · score · captions · cutter · run
 worker/tests/               End-to-end smoke test
 worker/requirements.txt · .env.example

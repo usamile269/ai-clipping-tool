@@ -32,7 +32,7 @@
   <section class="hero">
     <p class="eyebrow mono">AI CLIPPING TOOL — 100% FREE STACK</p>
     <h1>One long video in.<br><span class="hero-accent">Viral clips out.</span></h1>
-    <p class="hero-sub">Paste a YouTube link. The AI transcribes it, finds the moments
+    <p class="hero-sub">Upload a video file — or paste a link. The AI transcribes it, finds the moments
       most likely to go viral, reframes them to 9:16, burns animated captions and writes the title + hashtags.</p>
     <div class="hero-stats mono">
       <span><strong id="statClips">0</strong> clips made</span>
@@ -42,7 +42,26 @@
   </section>
 
   <section class="card tool-card" id="tool">
-    <div id="paneUrl">
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tabUpload" type="button" role="tab">⬆&nbsp; Upload video</button>
+      <button class="tab" id="tabLink" type="button" role="tab">🔗&nbsp; Video link</button>
+    </div>
+
+    <div id="paneUpload">
+      <label class="field-label">Video file</label>
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <span class="dz-title" id="dzTitle">Drop a video file here, or click to choose</span>
+        <span class="dz-sub" id="dzSub">MP4, MOV, WebM or MKV · up to 500 MB · up to 45 minutes</span>
+      </label>
+      <input id="fileInput" type="file" accept="video/*,.mkv,.m4v" class="hidden">
+      <div id="uploadProgress" class="hidden">
+        <div class="progress-bar"><div class="progress-fill" id="uploadFill"></div></div>
+        <p class="hint mono" id="uploadNote"></p>
+      </div>
+      <p class="hint">Uploading is the reliable way: YouTube blocks the free runner's IP, so link jobs often fail at download. Your file is stored <strong>temporarily</strong> on Vercel Blob (free tier) just so the worker can fetch it, and finished clips are published as a <strong>public</strong> GitHub Release — don't upload private videos.</p>
+    </div>
+
+    <div id="paneUrl" class="hidden">
       <label class="field-label" for="urlInput">Video link</label>
       <input id="urlInput" class="input" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">
       <p class="hint">YouTube, Vimeo or a direct video link — up to 45 minutes. Processing runs free on GitHub Actions and takes a few minutes; finished clips are published as a public GitHub Release, so don't use private videos.</p>
@@ -68,6 +87,13 @@
         <select id="language" class="input">
           <option value="auto" selected>Auto-detect</option><option value="en">English</option>
           <option value="ur">Urdu</option><option value="hi">Hindi</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="fillMode">Fill mode</label>
+        <select id="fillMode" class="input">
+          <option value="crop" selected>Crop — fill the frame</option>
+          <option value="blur">Blur pad — fit whole video</option>
         </select>
       </div>
     </div>
@@ -123,7 +149,7 @@
 
 <footer>
   <span>ClipForge — built on a 100% free, open-source stack: FFmpeg · yt-dlp · faster-whisper</span>
-  <span class="mono">v0.2 — GitHub Actions worker</span>
+  <span class="mono">v0.3 — GitHub Actions worker · upload mode</span>
 </footer>
 
 <script src="assets/app.js"></script>

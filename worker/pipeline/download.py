@@ -1,6 +1,9 @@
 """Download a source video — free tools only.
 
-Prefers yt-dlp (handles YouTube and 1,000+ sites). YouTube extraction is
+Direct file URLs (upload mode: Vercel Blob URLs, or any .mp4/.mov/…
+link on a non-media-site host) are downloaded as-is, first thing —
+no yt-dlp. Everything else prefers yt-dlp (handles YouTube and
+1,000+ sites). YouTube extraction is
 tried with a rotation of player clients (android, ios, tv, web_safari,
 mweb, android_vr, then a plain default attempt) because datacenter IPs
 often get bot-checked on some clients but not others. Every failed
@@ -14,7 +17,10 @@ download_url plus a qualities[] list of video-only streams, and
 when available, otherwise a ~360p video-only stream and the M4A audio
 are downloaded and muxed with ffmpeg (-c copy). Note: googlevideo URLs
 are IP-sensitive, so this route may or may not work from a given host —
-the real HTTP result is logged either way.
+the real HTTP result is logged either way. The file downloads themselves
+use chunked Range requests with a desktop Chrome User-Agent (see
+_http_download): a plain full-file GET of a googlevideo URL gets HTTP
+403 from many IPs, while Range chunks return 206.
 
 Falls back to a plain HTTP download for direct media links
 (.mp4/.mov/.webm/.mkv).
@@ -74,7 +80,12 @@ def get_duration(url: str, timeout: int = 120) -> float | None:
     """Best-effort duration (seconds) via yt-dlp, rotating player clients.
 
     Returns None if every attempt fails (callers warn and continue).
+    Direct file URLs (uploads) skip yt-dlp entirely — the pipeline probes
+    the duration from the downloaded file instead, so returning None here
+    just means "check later", not an error.
     """
+    if _is_direct_file_url(url):
+        return None
     cmd = _yt_dlp_cmd()
     if not cmd:
         return None
@@ -101,6 +112,26 @@ def _is_youtube(url: str) -> bool:
     return host in YOUTUBE_HOSTS or host.endswith(".youtube.com")
 
 
+MEDIA_HOSTS = ("vimeo.com", "dailymotion.com", "dai.ly")
+
+
+def _is_direct_file_url(url: str) -> bool:
+    """True when `url` is a plain video FILE to download as-is, not a page
+    for yt-dlp to extract: any Vercel Blob storage URL (uploaded files —
+    the upload-mode source), or a direct-media path (.mp4/.mov/…) on a
+    host that is not a known media site (YouTube / Vimeo / Dailymotion).
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("vercel-storage.com"):
+        return True
+    bare = host.removeprefix("www.").removeprefix("m.")
+    if _is_youtube(url) or bare in MEDIA_HOSTS or bare.endswith(".vimeo.com") \
+            or bare.endswith(".dailymotion.com"):
+        return False
+    return parsed.path.lower().endswith(DIRECT_EXTS)
+
+
 def _http_get_json(url: str, timeout: int = 60):
     """GET JSON via requests if available, else urllib. Returns (status, obj)."""
     try:
@@ -120,27 +151,157 @@ def _http_get_json(url: str, timeout: int = 60):
             return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def _http_download(url: str, dest: str, timeout: int = 600) -> int:
-    """Stream `url` to `dest`; return bytes written. Raises on HTTP errors."""
+CHROME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+             "AppleWebKit/537.36 (KHTML, like Gecko) "
+             "Chrome/131.0.0.0 Safari/537.36")
+RANGE_CHUNK = 10 * 1024 * 1024  # 10 MB per Range request
+RANGE_403_RETRIES = 3
+
+
+def _fetch_range(url: str, start: int, end: int, timeout: int):
+    """GET one byte range; return (status, headers-lowercased, body bytes).
+
+    Never raises for an HTTP status — the caller decides what to retry.
+    """
+    headers = {"User-Agent": CHROME_UA, "Range": f"bytes={start}-{end}"}
     try:
         import requests
-        with requests.get(url, timeout=timeout, stream=True,
-                          headers={"User-Agent": "ClipForge/1.0"}) as resp:
-            log.info("file GET -> HTTP %s (%s)", resp.status_code, url[:80])
-            print(f"[download] file GET -> HTTP {resp.status_code}", flush=True)
-            resp.raise_for_status()
-            written = 0
-            with open(dest, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=1 << 18):
-                    fh.write(chunk)
-                    written += len(chunk)
-            return written
+        resp = requests.get(url, timeout=timeout, headers=headers)
+        return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}, \
+            resp.content
     except ImportError:
-        req = urllib.request.Request(url, headers={"User-Agent": "ClipForge/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, \
-                open(dest, "wb") as fh:  # noqa: S310
-            shutil.copyfileobj(resp, fh)
-            return os.path.getsize(dest)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                return resp.status, \
+                    {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, \
+                {k.lower(): v for k, v in (exc.headers or {}).items()}, exc.read()
+
+
+def _parse_content_range(value: str | None):
+    """'bytes 0-10485759/52428800' -> (start, end, total|None)."""
+    if not value:
+        return None
+    try:
+        rng, _, total_s = value.partition("/")
+        start_s, _, end_s = rng.replace("bytes", "").strip().partition("-")
+        total = None if total_s.strip() in ("*", "") else int(total_s)
+        return int(start_s), int(end_s), total
+    except ValueError:
+        return None
+
+
+def _http_download(url: str, dest: str, timeout: int = 600) -> int:
+    """Download `url` to `dest` in 10 MB Range chunks; return bytes written.
+
+    googlevideo (DASH) URLs reject a plain full-file GET with HTTP 403 from
+    many IPs, while chunked Range requests — the way yt-dlp itself fetches
+    fragments — are accepted (HTTP 206). A desktop Chrome User-Agent is
+    sent on every request. A chunk that returns 403 is retried up to
+    RANGE_403_RETRIES times with a short backoff before giving up.
+    Raises on HTTP errors.
+    """
+    import time
+
+    total: int | None = None
+    written = 0
+    chunks = 0
+    last_status: int | None = None
+    with open(dest, "wb") as fh:
+        while total is None or written < total:
+            start = written
+            end = start + RANGE_CHUNK - 1
+            if total is not None:
+                end = min(end, total - 1)
+            status, headers, body = None, {}, b""
+            for attempt in range(RANGE_403_RETRIES + 1):
+                status, headers, body = _fetch_range(url, start, end, timeout)
+                last_status = status
+                if status != 403 or attempt == RANGE_403_RETRIES:
+                    break
+                wait = 2 * (attempt + 1)
+                log.warning("Range chunk bytes=%d-%d -> HTTP 403 "
+                            "(attempt %d/%d); retrying in %ds",
+                            start, end, attempt + 1, RANGE_403_RETRIES + 1, wait)
+                print(f"[download] range chunk {start}-{end} -> HTTP 403; "
+                      f"retry {attempt + 1}/{RANGE_403_RETRIES} in {wait}s",
+                      flush=True)
+                time.sleep(wait)
+            if status == 200:
+                # Server ignored the Range header and sent the whole file.
+                if start > 0:
+                    fh.seek(0)
+                    fh.truncate()
+                fh.write(body)
+                written = len(body)
+                total = written
+                chunks += 1
+                break
+            if status != 206:
+                raise RuntimeError(
+                    f"Range download failed: bytes={start}-{end} -> "
+                    f"HTTP {status}")
+            parsed = _parse_content_range(headers.get("content-range"))
+            if parsed is not None and parsed[2] is not None:
+                total = parsed[2]
+            if not body:
+                raise RuntimeError(
+                    f"Range download failed: empty body for "
+                    f"bytes={start}-{end} (HTTP 206)")
+            fh.write(body)
+            written += len(body)
+            chunks += 1
+            if total is None and len(body) < end - start + 1:
+                total = written  # short final chunk and no total was given
+    log.info("file download complete: total=%d bytes in %d chunk(s), "
+             "final HTTP status=%s (%s)", written, chunks, last_status,
+             url[:80])
+    print(f"[download] file download complete: {written} bytes, "
+          f"{chunks} chunk(s), final status {last_status}", flush=True)
+    return written
+
+
+def _stream_download(url: str, dest: str, timeout: int = 600) -> int:
+    """Plain streamed GET to `dest` (no Range) — fallback when the chunked
+    Range downloader is rejected by a host. Returns bytes written."""
+    req = urllib.request.Request(url, headers={"User-Agent": CHROME_UA})
+    written = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp, \
+            open(dest, "wb") as fh:  # noqa: S310 - scheme validated by caller
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            fh.write(chunk)
+            written += len(chunk)
+    return written
+
+
+def _direct_download(url: str, dest_dir: str) -> str:
+    """Download a direct file URL (e.g. an uploaded file on Vercel Blob)
+    straight to dest_dir/source.<ext> — no yt-dlp involved."""
+    ext = os.path.splitext(urlparse(url).path)[1].lower()
+    if ext not in DIRECT_EXTS:
+        ext = ".mp4"
+    dest = os.path.join(dest_dir, "source" + ext)
+    log.info("Direct file download: %s", url)
+    print(f"[download] direct file download: {url}", flush=True)
+    try:
+        size = _http_download(url, dest)
+    except Exception as exc:
+        log.warning("Chunked download failed (%s); retrying as a plain "
+                    "streamed download", exc)
+        print(f"[download] chunked download failed ({exc}); "
+              "falling back to streamed download", flush=True)
+        size = _stream_download(url, dest)
+    if size < 10_000:
+        raise RuntimeError(f"Direct download produced a suspiciously small "
+                           f"file ({size} bytes) for {url}")
+    log.info("Direct file download complete: %d bytes -> %s", size, dest)
+    print(f"[download] direct file download complete: {size} bytes", flush=True)
+    return dest
 
 
 def _has_audio(path: str) -> bool | None:
@@ -309,6 +470,13 @@ def download(url: str, dest_dir: str) -> str:
     if not url.lower().startswith(("http://", "https://")):
         raise ValueError("Only http(s) URLs are supported")
     os.makedirs(dest_dir, exist_ok=True)
+
+    # Upload mode / direct media links: the URL IS the file. Download it
+    # directly — yt-dlp extraction on such URLs wastes minutes on player
+    # clients and can hard-fail the job for no reason.
+    if _is_direct_file_url(url):
+        return _direct_download(url, dest_dir)
+
     out_tpl = os.path.join(dest_dir, "source.%(ext)s")
 
     cmd = _yt_dlp_cmd()

@@ -60,11 +60,15 @@ export default async function handler(req, res) {
         .filter((a) => /\.mp4$/i.test(a.name))
         .map((a) => {
           const m = metaByFile[a.name] || {};
+          const thumbAsset = m.thumbnail
+            ? assets.find((x) => x.name === m.thumbnail) : null;
           return {
             file: a.name, title: m.title || a.name.replace(/\.mp4$/i, ""),
             score: m.score ?? null, why: m.why || "", hashtags: m.hashtags || "",
             start: m.start ?? 0, duration: m.duration ?? null,
             size: a.size, download_url: a.download_url,
+            thumbnail: m.thumbnail || null,
+            thumbnail_url: thumbAsset ? thumbAsset.download_url : null,
           };
         });
       return send(res, 200, {

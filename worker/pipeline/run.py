@@ -40,6 +40,7 @@ def run_pipeline(job_id: str, opts: dict, source_url: str | None = None,
     clip_length = float(opts.get("clip_length", 45))
     style = opts.get("caption_style", "bold-pop")
     language = opts.get("language", "auto")
+    fill_mode = opts.get("fill_mode") if opts.get("fill_mode") in ("crop", "blur") else "crop"
 
     if source_url:
         stage("download", 8, "Downloading video")
@@ -66,14 +67,50 @@ def run_pipeline(job_id: str, opts: dict, source_url: str | None = None,
     for i, m in enumerate(moments):
         pct = 58 + int(38 * (i + 1) / max(len(moments), 1))
         stage("cut" if i == 0 else "captions", pct, f"Rendering clip {i + 1}/{len(moments)}")
+
+        # Jump cuts — ONLY when word-level timestamps exist for this clip,
+        # because captions are re-timed through the exact same keep-ranges
+        # (captions.make_time_map). Without word timings we cannot prove
+        # caption sync on a shortened timeline, so we don't cut.
+        keep_ranges = time_map = removed_ranges = None
+        clip_segs = [s for s in segments
+                     if s["end"] > m["start"] and s["start"] < m["end"]]
+        if any(s.get("words") for s in clip_segs):
+            silences = cutter.detect_silences(source, m["start"], m["duration"])
+            cand = cutter.build_keep_ranges(silences, m["duration"]) if silences else None
+            if cand:
+                keep_ranges = cand
+                time_map, removed_ranges = captions.make_time_map(cand, m["duration"])
+                log.info("[%s] clip %d: jump cuts remove %.1fs of silence "
+                         "(%d ranges kept)", job_id, i + 1,
+                         m["duration"] - sum(e - s for s, e in cand), len(cand))
+
         ass = captions.write_ass(segments, m["start"], m["end"], style,
-                                 os.path.join(base, "clips", f"clip-{i + 1}.ass"))
+                                 os.path.join(base, "clips", f"clip-{i + 1}.ass"),
+                                 hook_title=m["title"],
+                                 time_map=time_map, removed_ranges=removed_ranges)
+
+        # Punch-in zoom on the loudest ~1.5s of the segment, expressed on
+        # the OUTPUT timeline (mapped through the jump cuts if active).
+        p0, p1 = cutter.loudest_window(source, m["start"], m["duration"])
+        if time_map:
+            p0, p1 = time_map(p0), time_map(p1)
+        punch = (p0, p1) if p1 - p0 >= 0.5 else None
+
         out = os.path.join(base, "clips", f"clip-{i + 1}.mp4")
-        cutter.cut_clip(source, m["start"], m["duration"], out, ass)
+        cutter.cut_clip(source, m["start"], m["duration"], out, ass,
+                        fill_mode=fill_mode, keep_ranges=keep_ranges, punch=punch)
+        thumb_name = f"clip-{i + 1}.jpg"
+        thumb = cutter.make_thumbnail(
+            out, os.path.join(base, "clips", thumb_name))
+        out_duration = (sum(e - s for s, e in keep_ranges)
+                        if keep_ranges else m["duration"])
         clips.append({
             "index": i + 1, "file": f"clip-{i + 1}.mp4",
             "title": m["title"], "score": m["score"], "why": m["why"],
-            "hashtags": m["hashtags"], "start": m["start"], "duration": m["duration"],
+            "hashtags": m["hashtags"], "start": m["start"],
+            "duration": round(out_duration, 2),
+            "thumbnail": thumb_name if thumb else None,
             "download_url": f"/api/download/{job_id}/clip-{i + 1}.mp4",
         })
     stage("done", 100, "All clips ready")
