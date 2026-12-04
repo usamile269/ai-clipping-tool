@@ -81,15 +81,49 @@ cd worker && python3 tests/test_pipeline.py
 cd worker && python -m pipeline.run /path/to/video.mp4 5 45
 ```
 
-## How it will deploy
+## Live architecture (v0.2) — GitHub Actions is the free worker
 
-1. Push this folder to a new GitHub repo **`usamile269/ai-clipping-tool`**.
-2. Import that repo in Vercel — it is a static site, no build step; the
-   included `vercel.json` is all the config it needs.
-3. Run the worker separately on a free host (Hugging Face Spaces Docker,
-   Render free web service, or a home PC) and set its public URL in the
-   page's *Worker settings* field. Vercel cannot run FFmpeg/Whisper jobs —
-   that is why the worker is a separate service by design.
+```
+Browser ─▶ Vercel /api/trigger ─▶ GitHub Actions workflow `clip.yml`
+                                        (free on this public repo:
+                                         yt-dlp → whisper → score →
+                                         FFmpeg 9:16 + captions)
+                                              │
+Website ◀─ Vercel /api/status ◀── GitHub Release `job-<job_id>`
+                                   (clips .mp4 + metadata.json)
+```
+
+The PAT is held **server-side only** in Vercel env `GH_PAT`; the browser
+never sees it. The local FastAPI worker (`worker/app.py`) remains an
+alternative for running the same pipeline on your own machine.
+
+### One-time setup (owner only)
+
+1. **Create a fine-grained GitHub PAT:** GitHub → Settings → Developer
+   settings → Personal access tokens → *Fine-grained tokens* → Generate.
+   - Resource owner: `usamile269`; Repository access: **Only select
+     repositories → `ai-clipping-tool`**.
+   - Repository permissions: **Actions: Read and write** and
+     **Contents: Read and write** (Contents is needed to publish the
+     clips as Releases). Metadata (read) is added automatically.
+   - Copy the token once — GitHub won't show it again.
+2. **Add it to Vercel:** project `ai-clipping-tool` → Settings →
+   Environment Variables → add `GH_PAT` = the token (Production), then
+   **redeploy** so the serverless functions pick it up.
+3. Done — the site now makes real clips. Without `GH_PAT` the API returns
+   a clear `backend_not_configured` error and the page shows it honestly
+   (no demo/fake clips).
+
+### Limits & privacy (read this)
+
+- **Videos up to 45 minutes** — longer videos are rejected by the runner.
+- **Free = slow:** CPU transcription + rendering on a shared runner takes
+  minutes. GitHub Actions minutes are free for public repos.
+- **⚠️ Privacy: this is a public repo, so every clip published as a
+  Release is PUBLIC** — anyone with the link can download it. Never run
+  private/personal videos through the live site.
+- Reframing is centre-crop (no face-tracking yet); no auto-posting yet —
+  clips download ready to post.
 
 ## Free-tier limitations (honest list)
 

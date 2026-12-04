@@ -23,7 +23,7 @@
     <a href="#tool">Tool</a><a href="#how">How it works</a><a href="#clips" id="navResults" class="hidden">My clips</a>
   </nav>
   <div class="nav-right">
-    <span class="pill mono" id="backendPill" title="Worker status">● checking worker…</span>
+    <span class="pill mono" id="backendPill" title="Backend status">● checking backend…</span>
     <span class="pill pill-dev">Developed by Dev Ahmad</span>
   </div>
 </header>
@@ -32,7 +32,7 @@
   <section class="hero">
     <p class="eyebrow mono">AI CLIPPING TOOL — 100% FREE STACK</p>
     <h1>One long video in.<br><span class="hero-accent">Viral clips out.</span></h1>
-    <p class="hero-sub">Paste a YouTube link or drop a video. The AI transcribes it, finds the moments
+    <p class="hero-sub">Paste a YouTube link. The AI transcribes it, finds the moments
       most likely to go viral, reframes them to 9:16, burns animated captions and writes the title + hashtags.</p>
     <div class="hero-stats mono">
       <span><strong id="statClips">0</strong> clips made</span>
@@ -42,23 +42,10 @@
   </section>
 
   <section class="card tool-card" id="tool">
-    <div class="tabs" role="tablist">
-      <button class="tab active" id="tabUrl" role="tab">YouTube / Video link</button>
-      <button class="tab" id="tabFile" role="tab">Upload a file</button>
-    </div>
-
     <div id="paneUrl">
       <label class="field-label" for="urlInput">Video link</label>
       <input id="urlInput" class="input" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">
-    </div>
-
-    <div id="paneFile" class="hidden">
-      <label class="field-label">Video file</label>
-      <label class="dropzone" id="dropzone" for="fileInput">
-        <input id="fileInput" type="file" accept="video/*" hidden>
-        <span class="dz-title" id="dzTitle">Drop your video here, or click to browse</span>
-        <span class="dz-sub mono" id="dzSub">MP4 / MOV / WEBM — processed by your own worker, nothing is uploaded to a third party</span>
-      </label>
+      <p class="hint">YouTube, Vimeo or a direct video link — up to 45 minutes. Processing runs free on GitHub Actions and takes a few minutes; finished clips are published as a public GitHub Release, so don't use private videos.</p>
     </div>
 
     <div class="options-grid">
@@ -93,13 +80,6 @@
       <button class="style-chip" data-style="karaoke"><span class="chip-preview chip-karaoke">Aa</span>Karaoke<small>progress fill effect</small></button>
     </div>
 
-    <details class="advanced">
-      <summary>Worker settings</summary>
-      <label class="field-label" for="backendUrl">Worker URL (your free backend)</label>
-      <input id="backendUrl" class="input mono" type="url" value="http://localhost:8000">
-      <p class="hint">Leave as-is for local use. If the worker is offline, the tool runs in demo mode so you can preview the full flow.</p>
-    </details>
-
     <button class="btn-primary" id="processBtn">✂&nbsp; Create my clips</button>
     <p class="form-error hidden" id="formError" role="alert"></p>
   </section>
@@ -111,6 +91,7 @@
     </div>
     <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
     <ol class="stages" id="stageList">
+      <li data-stage="queued"><span class="stage-dot"></span>Queued on GitHub Actions (free runner)</li>
       <li data-stage="download"><span class="stage-dot"></span>Downloading video</li>
       <li data-stage="transcribe"><span class="stage-dot"></span>Transcribing speech (Whisper)</li>
       <li data-stage="score"><span class="stage-dot"></span>Finding viral moments (AI scoring)</li>
@@ -132,7 +113,7 @@
   <section class="how" id="how">
     <h2>How it works</h2>
     <div class="how-grid">
-      <div class="card how-card"><span class="mono how-num">01</span><h3>Transcribe</h3><p>faster-whisper runs locally and turns speech into timed text — English, Urdu or Hindi.</p></div>
+      <div class="card how-card"><span class="mono how-num">01</span><h3>Transcribe</h3><p>faster-whisper runs on a free GitHub Actions runner and turns speech into timed text — English, Urdu or Hindi.</p></div>
       <div class="card how-card"><span class="mono how-num">02</span><h3>Score moments</h3><p>Hooks, questions, strong claims, laughter and energy peaks are scored for virality. An optional free Groq key sharpens the picks — it works without one too.</p></div>
       <div class="card how-card"><span class="mono how-num">03</span><h3>Cut &amp; reframe</h3><p>FFmpeg cuts each moment and reframes it to 9:16 with a centre-weighted crop, ready for Shorts, Reels and TikTok.</p></div>
       <div class="card how-card"><span class="mono how-num">04</span><h3>Caption &amp; post</h3><p>Animated-style captions are burned in, and every clip ships with a title and hashtags so posting takes one tap.</p></div>
@@ -142,7 +123,7 @@
 
 <footer>
   <span>ClipForge — built on a 100% free, open-source stack: FFmpeg · yt-dlp · faster-whisper</span>
-  <span class="mono">v0.1 MVP</span>
+  <span class="mono">v0.2 — GitHub Actions worker</span>
 </footer>
 
 <script src="assets/app.js"></script>
