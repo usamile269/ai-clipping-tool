@@ -1,0 +1,200 @@
+# WARP egress test — ONE-OFF DIAGNOSTIC, delete this file after the test.
+#
+# Purpose: find out whether routing a GitHub Actions runner's traffic
+# through Cloudflare WARP (via the usque MASQUE client, SOCKS proxy on
+# 127.0.0.1:40000 with --http2) lets the runner download from YouTube,
+# where direct yt-dlp is bot-blocked ("Sign in to confirm you're not a
+# bot") and Prexzy's googlevideo URLs return 403 to foreign IPs.
+#
+# Test A: yt-dlp download of a real video THROUGH the WARP proxy.
+# Test B: Prexzy ytmp4 API -> ~360p googlevideo URL -> full-file download
+#         THROUGH the WARP proxy.
+# Every step echoes a clear PASS/FAIL marker for quick log reading.
+
+name: WARP egress test
+
+run-name: "WARP egress test"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warp-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install usque (MASQUE client)
+        run: |
+          set -x
+          # Resolve the latest linux/amd64 release asset via the GitHub
+          # releases API (jq if present, grep fallback).
+          API_JSON="$(curl -sL https://api.github.com/repos/Diniboy1123/usque/releases/latest)"
+          if command -v jq >/dev/null 2>&1; then
+            ASSET_URL="$(printf '%s' "$API_JSON" | jq -r '.assets[] | select(.name | test("linux.*amd64|amd64.*linux"; "i")) | .browser_download_url' | head -1)"
+          else
+            ASSET_URL="$(printf '%s' "$API_JSON" | grep -oE '"browser_download_url": *"[^"]+"' | cut -d'"' -f4 | grep -i linux | grep -i amd64 | head -1)"
+          fi
+          echo "usque asset URL: $ASSET_URL"
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "USQUE INSTALL RESULT: FAIL (could not resolve release asset URL)"
+            exit 0
+          fi
+          curl -sL -o usque-download "$ASSET_URL"
+          ls -la usque-download
+          # The asset may be a raw binary or an archive; handle both.
+          if file usque-download | grep -qiE 'zip|gzip|tar'; then
+            mkdir -p usque-extract
+            (cd usque-extract && (unzip -o ../usque-download >/dev/null 2>&1 || tar xf ../usque-download) && find . -type f -name '*usque*' -exec cp {} ../usque \;)
+          else
+            cp usque-download usque
+          fi
+          chmod +x ./usque
+          ls -la ./usque
+          echo "USQUE INSTALL RESULT: PASS"
+          # Print help FIRST so the log is self-diagnosing for the
+          # register/connect step below.
+          ./usque --help || true
+          ./usque register --help || true
+          ./usque socks --help || true
+
+      - name: Register + connect WARP (usque socks --http2)
+        run: |
+          # Never hard-fail the workflow here: if WARP cannot be set up,
+          # mark WARP=OFF and let the test steps run (and fail clearly).
+          echo "WARP=OFF" >> "$GITHUB_ENV"
+          if [ ! -x ./usque ]; then
+            echo "WARP CONNECT RESULT: FAIL (usque binary missing)"
+            exit 0
+          fi
+          set +e
+          # Register non-interactively: try the known flag spellings,
+          # fall back to piping "y" for a ToS prompt.
+          ./usque register --accept-tos || ./usque register -a || printf 'y\n' | ./usque register
+          REG_RC=$?
+          echo "usque register exit code: $REG_RC"
+          ls -la
+          # Start the SOCKS proxy in the background (HTTP/2 mode — the
+          # mode that worked in prior tests; default QUIC timed out).
+          nohup ./usque socks --http2 -p 40000 > usque.log 2>&1 &
+          echo "usque started, pid $!"
+          # Wait for the proxy port, then verify egress.
+          for i in $(seq 1 15); do
+            sleep 2
+            if curl -s --max-time 10 --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o trace.txt 2>/dev/null; then
+              break
+            fi
+            echo "waiting for proxy... attempt $i"
+          done
+          echo "--- usque log tail ---"
+          tail -20 usque.log || true
+          echo "--- cloudflare trace via proxy ---"
+          cat trace.txt 2>/dev/null || echo "(no trace output)"
+          TRACE="$(cat trace.txt 2>/dev/null | grep -E 'warp|ip=' || true)"
+          echo "$TRACE"
+          if grep -q 'warp=on' trace.txt 2>/dev/null; then
+            echo "WARP=ON" >> "$GITHUB_ENV"
+            # Remove the OFF marker written above by re-exporting for
+            # later steps via a status file they read instead:
+            echo "on" > warp-status.txt
+            echo "WARP CONNECT RESULT: PASS (warp=on)"
+          else
+            echo "off" > warp-status.txt
+            echo "WARP CONNECT RESULT: FAIL (WARP=OFF — tests will still run and report)"
+          fi
+          exit 0
+
+      - name: Test A — yt-dlp download through WARP
+        run: |
+          set +e
+          echo "WARP status: $(cat warp-status.txt 2>/dev/null || echo unknown)"
+          pip install -q yt-dlp || python3 -m pip install -q yt-dlp
+          yt-dlp --version || true
+          ALL_PROXY=socks5h://127.0.0.1:40000 \
+            yt-dlp -f "bv*+ba/b" --merge-output-format mp4 --no-playlist \
+              -o warp-test.mp4 "https://youtu.be/QQV-0OUGxGs"
+          DL_RC=$?
+          echo "yt-dlp exit code: $DL_RC"
+          ls -la warp-test.mp4 2>/dev/null || echo "(no warp-test.mp4 produced)"
+          if [ -f warp-test.mp4 ]; then
+            ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,width,height -of default=noprint_wrappers=1 warp-test.mp4 || true
+          fi
+          if [ "$DL_RC" -eq 0 ] && [ -s warp-test.mp4 ]; then
+            echo "TEST A RESULT: PASS"
+          else
+            echo "TEST A RESULT: FAIL"
+          fi
+          true
+
+      - name: Test B — Prexzy googlevideo download through WARP
+        run: |
+          set +e
+          echo "WARP status: $(cat warp-status.txt 2>/dev/null || echo unknown)"
+          curl -s "https://prexzyapis.com/download/ytmp4?url=https%3A%2F%2Fyoutu.be%2FQQV-0OUGxGs" -o prexzy.json
+          echo "Prexzy API response size: $(stat -c%s prexzy.json 2>/dev/null || echo '?') bytes"
+          head -c 500 prexzy.json; echo
+          # Extract one ~360p googlevideo URL (robust recursive walk:
+          # prefer an entry whose height/quality is closest to 360).
+          python3 - <<'PYEOF'
+          import json, re, sys
+          try:
+              data = json.load(open("prexzy.json"))
+          except Exception as e:
+              print("could not parse prexzy.json:", e); sys.exit(0)
+          cands = []
+          def walk(node, ctx=""):
+              if isinstance(node, dict):
+                  url = None
+                  for k, v in node.items():
+                      if isinstance(v, str) and "googlevideo.com" in v:
+                          url = v
+                  if url:
+                      h = None
+                      for k, v in node.items():
+                          if isinstance(v, (int, float)) and k.lower() in ("height", "quality", "resolution"):
+                              h = float(v)
+                          if isinstance(v, str):
+                              m = re.search(r"(\d{3,4})p", v)
+                              if m and h is None:
+                                  h = float(m.group(1))
+                      m = re.search(r"itag=(\d+)", url)
+                      cands.append((h, m.group(1) if m else "?", url))
+                  for v in node.values():
+                      walk(v)
+              elif isinstance(node, list):
+                  for v in node:
+                      walk(v)
+              elif isinstance(node, str) and "googlevideo.com" in node:
+                  cands.append((None, "?", node))
+          walk(data)
+          print(f"googlevideo candidates found: {len(cands)}")
+          if not cands:
+              sys.exit(0)
+          def score(c):
+              h = c[0]
+              return abs(h - 360) if h else 9999
+          cands.sort(key=score)
+          h, itag, url = cands[0]
+          print(f"chosen: height={h} itag={itag}")
+          open("prexzy-url.txt", "w").write(url)
+          PYEOF
+          if [ ! -s prexzy-url.txt ]; then
+            echo "TEST B RESULT: FAIL (no googlevideo URL extracted from Prexzy response)"
+            exit 0
+          fi
+          # FULL-file download through the proxy (not a range request).
+          curl -L --proxy socks5h://127.0.0.1:40000 -o prexzy-test.mp4 "$(cat prexzy-url.txt)"
+          DL_RC=$?
+          echo "curl exit code: $DL_RC"
+          ls -la prexzy-test.mp4 2>/dev/null || echo "(no prexzy-test.mp4 produced)"
+          if [ -f prexzy-test.mp4 ]; then
+            ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,width,height -of default=noprint_wrappers=1 prexzy-test.mp4 || true
+          fi
+          if [ "$DL_RC" -eq 0 ] && [ -s prexzy-test.mp4 ]; then
+            echo "TEST B RESULT: PASS"
+          else
+            echo "TEST B RESULT: FAIL"
+          fi
+          true
